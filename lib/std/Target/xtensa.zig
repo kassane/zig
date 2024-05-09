@@ -15,7 +15,10 @@ pub const Feature = enum {
     dfpaccel,
     div32,
     esp32s2ops,
+    esp32s3ops,
+    esp_lowering,
     exception,
+    expstate,
     extendedl32r,
     fp,
     highpriinterrupts,
@@ -38,6 +41,7 @@ pub const Feature = enum {
     rvector,
     s32c1i,
     sext,
+    text_section_literals,
     threadptr,
     timers1,
     timers2,
@@ -99,9 +103,24 @@ pub const all_features = blk: {
         .description = "Support Xtensa esp32-s2 ISA extension",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.esp32s3ops)] = .{
+        .llvm_name = "esp32s3ops",
+        .description = "Support Xtensa esp32-s3 ISA extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.esp_lowering)] = .{
+        .llvm_name = "esp-lowering",
+        .description = "Enable ESP32-S3 Q register vector lowering",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.exception)] = .{
         .llvm_name = "exception",
         .description = "Enable Xtensa Exception option",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.expstate)] = .{
+        .llvm_name = "expstate",
+        .description = "Enable Xtensa EXPSTATE option",
         .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.extendedl32r)] = .{
@@ -224,6 +243,11 @@ pub const all_features = blk: {
         .description = "Enable Xtensa Sign Extend option",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.text_section_literals)] = .{
+        .llvm_name = "text-section-literals",
+        .description = "Enable Xtensa Text Section Literals option",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.threadptr)] = .{
         .llvm_name = "threadptr",
         .description = "Enable Xtensa THREADPTR option",
@@ -271,6 +295,7 @@ pub const cpu = struct {
             .dfpaccel,
             .div32,
             .exception,
+            .expstate,
             .fp,
             .highpriinterrupts_level7,
             .interrupt,
@@ -287,6 +312,7 @@ pub const cpu = struct {
             .rvector,
             .s32c1i,
             .sext,
+            .text_section_literals,
             .threadptr,
             .timers3,
             .windowed,
@@ -316,6 +342,42 @@ pub const cpu = struct {
             .regprotect,
             .rvector,
             .sext,
+            .text_section_literals,
+            .threadptr,
+            .timers3,
+            .windowed,
+        }),
+    };
+    pub const esp32s3: CpuModel = .{
+        .name = "esp32s3",
+        .llvm_name = "esp32s3",
+        .features = featureSet(&[_]Feature{
+            .bool,
+            .clamps,
+            .coprocessor,
+            .dcache,
+            .debug,
+            .density,
+            .div32,
+            .esp32s3ops,
+            .exception,
+            .fp,
+            .highpriinterrupts_level7,
+            .interrupt,
+            .loop,
+            .mac16,
+            .minmax,
+            .miscsr,
+            .mul16,
+            .mul32,
+            .mul32high,
+            .nsa,
+            .prid,
+            .regprotect,
+            .rvector,
+            .s32c1i,
+            .sext,
+            .text_section_literals,
             .threadptr,
             .timers3,
             .windowed,

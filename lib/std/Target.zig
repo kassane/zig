@@ -19,6 +19,21 @@ pub const Os = struct {
         freestanding,
         other,
 
+        esp32,
+        esp32s2,
+        esp32s3,
+        esp8266,
+        esp32c2,
+        esp32c3,
+        esp32c5,
+        esp32c6,
+        esp32c61,
+        esp32h2,
+        esp32h21,
+        esp32h4,
+        esp32p4,
+        esp32s31,
+
         fuchsia,
         managarm,
 
@@ -162,6 +177,21 @@ pub const Os = struct {
                 .gba,
 
                 .emscripten,
+
+                .esp32,
+                .esp32s2,
+                .esp32s3,
+                .esp8266,
+                .esp32c2,
+                .esp32c3,
+                .esp32c5,
+                .esp32c6,
+                .esp32c61,
+                .esp32h2,
+                .esp32h21,
+                .esp32h4,
+                .esp32p4,
+                .esp32s31,
 
                 .ashetos,
                 => .none,
@@ -384,6 +414,21 @@ pub const Os = struct {
             return switch (tag) {
                 .freestanding,
                 .other,
+
+                .esp32,
+                .esp32s2,
+                .esp32s3,
+                .esp8266,
+                .esp32c2,
+                .esp32c3,
+                .esp32c5,
+                .esp32c6,
+                .esp32c61,
+                .esp32h2,
+                .esp32h21,
+                .esp32h4,
+                .esp32p4,
+                .esp32s31,
 
                 .managarm,
 
@@ -974,6 +1019,20 @@ pub const Abi = enum {
             .ps3 => .ilp32,
             .emscripten => .musl,
 
+            .esp32,
+            .esp32s2,
+            .esp32s3,
+            .esp8266,
+            .esp32c2,
+            .esp32c3,
+            .esp32c5,
+            .esp32c6,
+            .esp32c61,
+            .esp32h2,
+            .esp32h21,
+            .esp32h4,
+            .esp32p4,
+            .esp32s31,
             .illumos,
             .fuchsia,
             .managarm,
@@ -1359,7 +1418,7 @@ pub const Cpu = struct {
         pub const Set = struct {
             ints: [usize_count]usize,
 
-            pub const needed_bit_count = 320;
+            pub const needed_bit_count = 329;
             pub const byte_count = @divCeil(needed_bit_count, 8);
             pub const usize_count = (byte_count + (@sizeOf(usize) - 1)) / @sizeOf(usize);
             pub const Index = std.math.Log2Int(@Int(.unsigned, usize_count * @bitSizeOf(usize)));
@@ -2505,7 +2564,19 @@ pub const Cpu = struct {
                     else => generic(arch),
                 },
                 .powerpc64le => &powerpc.cpu.pwr8,
-                .riscv32, .riscv32be => &riscv.cpu.rv32gc,
+                .riscv32, .riscv32be => switch (os.tag) {
+                    .esp32c2 => &riscv.cpu.esp32c2,
+                    .esp32c3 => &riscv.cpu.esp32c3,
+                    .esp32c5 => &riscv.cpu.esp32c5,
+                    .esp32c6 => &riscv.cpu.esp32c6,
+                    .esp32c61 => &riscv.cpu.esp32c61,
+                    .esp32h2 => &riscv.cpu.esp32h2,
+                    .esp32h21 => &riscv.cpu.esp32h21,
+                    .esp32h4 => &riscv.cpu.esp32h4,
+                    .esp32p4 => &riscv.cpu.esp32p4,
+                    .esp32s31 => &riscv.cpu.esp32s31,
+                    else => &riscv.cpu.rv32gc,
+                },
                 .riscv64, .riscv64be => &riscv.cpu.rv64gc,
                 .s390x => &s390x.cpu.arch11,
                 .sh, .sheb => switch (os.tag) {
@@ -2535,7 +2606,13 @@ pub const Cpu = struct {
                     .ps5 => &x86.cpu.znver2,
                     else => generic(arch),
                 },
-                .xtensa => &xtensa.cpu.esp32,
+                .xtensa => switch (os.tag) {
+                    .esp32 => &xtensa.cpu.esp32,
+                    .esp32s2 => &xtensa.cpu.esp32s2,
+                    .esp32s3 => &xtensa.cpu.esp32s3,
+                    .esp8266 => &xtensa.cpu.esp8266,
+                    else => &xtensa.cpu.esp32,
+                },
                 .wasm32, .wasm64 => &wasm.cpu.lime1,
 
                 else => generic(arch),
@@ -2723,6 +2800,20 @@ pub fn requiresLibC(target: *const Target) bool {
         .gba,
         .psp,
         .vita,
+        .esp32,
+        .esp32s2,
+        .esp32s3,
+        .esp8266,
+        .esp32c2,
+        .esp32c3,
+        .esp32c5,
+        .esp32c6,
+        .esp32c61,
+        .esp32h2,
+        .esp32h21,
+        .esp32h4,
+        .esp32p4,
+        .esp32s31,
         .hurd,
         .wasi,
         .uefi,
@@ -2881,6 +2972,21 @@ pub const DynamicLinker = struct {
 
             .freestanding,
             .other,
+
+            .esp32,
+            .esp32s2,
+            .esp32s3,
+            .esp8266,
+            .esp32c2,
+            .esp32c3,
+            .esp32c5,
+            .esp32c6,
+            .esp32c61,
+            .esp32h2,
+            .esp32h21,
+            .esp32h4,
+            .esp32p4,
+            .esp32s31,
 
             .plan9,
             .rtems,
@@ -3354,6 +3460,21 @@ pub const DynamicLinker = struct {
 
             .freestanding,
             .other,
+
+            .esp32,
+            .esp32s2,
+            .esp32s3,
+            .esp8266,
+            .esp32c2,
+            .esp32c3,
+            .esp32c5,
+            .esp32c6,
+            .esp32c61,
+            .esp32h2,
+            .esp32h21,
+            .esp32h4,
+            .esp32p4,
+            .esp32s31,
 
             .plan9,
             .rtems,
@@ -3952,6 +4073,27 @@ pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
         },
 
         .opengl => null,
+
+        .esp32,
+        .esp32s2,
+        .esp32s3,
+        .esp8266,
+        .esp32c2,
+        .esp32c3,
+        .esp32c5,
+        .esp32c6,
+        .esp32c61,
+        .esp32h2,
+        .esp32h21,
+        .esp32h4,
+        .esp32p4,
+        .esp32s31,
+        => switch (c_type) {
+            .char => return 8,
+            .short, .ushort => return 16,
+            .int, .uint, .float, .long, .ulong => return 32,
+            .longlong, .ulonglong, .double, .longdouble => return 64,
+        },
     };
 }
 

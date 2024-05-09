@@ -277,13 +277,13 @@ pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) 
         .x86c16,
         .x86_64,
         .xcore,
+        .xtensa,
         .nvptx,
         .nvptx64,
         .lanai,
         .wasm32,
         .wasm64,
         .ve,
-        .xtensa,
         => true,
 
         // Third-party LLVM backend exists.

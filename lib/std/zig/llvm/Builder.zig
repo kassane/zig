@@ -326,6 +326,22 @@ pub fn tripleForTarget(allocator: Allocator, target: *const std.Target) ![]const
         .gba,
         .ashetos,
         => "unknown",
+
+        .esp32,
+        .esp32s2,
+        .esp32s3,
+        .esp8266,
+        .esp32c2,
+        .esp32c3,
+        .esp32c5,
+        .esp32c6,
+        .esp32c61,
+        .esp32h2,
+        .esp32h21,
+        .esp32h4,
+        .esp32p4,
+        .esp32s31,
+        => "espidf",
     };
     try llvm_triple.appendSlice(allocator, llvm_os);
 
@@ -608,7 +624,7 @@ pub const DataLayout = struct {
             else
                 "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
             .xcore => "e-m:e-p:32:32-i1:8:32-i8:8:32-i16:16:32-i64:32-f64:32-a:0:32-n32",
-            .xtensa => "e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-n32",
+            .xtensa => "e-m:e-p:32:32-i64:64-i128:128-n32",
 
             .alpha,
             .arceb,
