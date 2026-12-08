@@ -8987,10 +8987,7 @@ fn checkMergeAllowed(sema: *Sema, block: *Block, src: LazySrcLoc, peer_ty: Type)
     const zcu = pt.zcu;
     const target = zcu.getTarget();
 
-    if (!peer_ty.isPtrAtRuntime(zcu)) {
-        return;
-    }
-
+    if (!peer_ty.isPtrAtRuntime(zcu)) return;
     const as = peer_ty.ptrAddressSpace(zcu);
     if (!target_util.addrSpaceIsLogical(target, as)) return;
     if (target_util.spirvVariablePointersEnabled(target, as)) return;
@@ -8999,13 +8996,14 @@ fn checkMergeAllowed(sema: *Sema, block: *Block, src: LazySrcLoc, peer_ty: Type)
         const msg = try sema.errMsg(src, "value with non-mergable pointer type '{f}' depends on runtime control flow", .{peer_ty.fmt(zcu)});
         errdefer msg.destroy(sema.gpa);
 
-        const runtime_src = block.runtime_cond orelse block.runtime_loop.?;
-        try sema.errNote(runtime_src, msg, "runtime control flow here", .{});
+        if (block.runtime_cond orelse block.runtime_loop) |runtime_src| {
+            try sema.errNote(runtime_src, msg, "runtime control flow here", .{});
+        }
 
         const backend = std.zig.compilerBackend(target, zcu.comp.config.use_llvm);
-        try sema.errNote(src, msg, "pointers with address space '{s}' cannot be returned from a branch on target '{s}-{s}' by compiler backend '{s}'", .{
+        try sema.errNote(src, msg, "pointers with address space {q} cannot be returned from a branch on target \"{s}-{s}\" by compiler backend {q}", .{
             @tagName(as),
-            @tagName(target.cpu.arch.family()),
+            @tagName(target.cpu.arch),
             @tagName(target.os.tag),
             @tagName(backend),
         });
