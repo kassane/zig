@@ -28,7 +28,7 @@ next_arg_index: u32 = 0,
 /// arithmetic on the same operand doesn't re-emit `OpCompositeExtract` per
 /// limb per use. Slices are owned by `cg.arena`.
 composite_limbs: std.AutoHashMapUnmanaged(Id, []const Id) = .empty,
-block_stack: std.ArrayList(*Block) = .empty,
+merge_stack: std.ArrayList(MergeBlock) = .empty,
 block_label: Id = .none,
 /// Whether the current block has been terminated by a terminator
 /// instruction (e.g. OpKill from inline assembly). When true, no further
@@ -37,7 +37,6 @@ block_terminated: bool = false,
 block_results: std.AutoHashMapUnmanaged(Air.Inst.Index, Id) = .empty,
 inst_results: std.AutoHashMapUnmanaged(Air.Inst.Index, Id) = .empty,
 tracked_allocas: std.AutoHashMapUnmanaged(Id, ?Id) = .empty,
-loop_switches: std.AutoHashMapUnmanaged(Air.Inst.Index, LoopSwitch) = .empty,
 id_scratch: std.ArrayList(Id) = .empty,
 
 fn bigIntBits(cg: *const CodeGen) u16 {
@@ -89,13 +88,12 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_add_safe,
         .expand_sub_safe,
         .expand_mul_safe,
-
         .expand_array_splat,
         .expand_array_to_vector,
+        .expand_slice_elem_val,
+        .expand_loop_switch_br,
     });
 }
-
-const LoopSwitch = struct { cond_var: Id, continue_label: Id };
 
 /// Pointer-typed AIR refs should resolve through `resolvePtr` to handle the
 /// `tracked_allocas` case explicitly at every use site.
@@ -106,63 +104,33 @@ const Ptr = union(enum) {
     tracked: struct { id: Id, slot: *?Id },
 };
 
-/// Tracks how control flow leaves a Zig `block` under SPIR-V's structured
-/// control flow rules.
-const Block = union(enum) {
-    const Incoming = struct {
-        src_label: Id,
-        /// Block index (u32) that control flow should jump to next.
-        next_block: Id,
-    };
+const BlockExit = struct {
+    predecessor: Id,
+    target: Id,
+};
 
-    const SelectionMerge = struct {
-        incoming: Incoming,
-        /// Label of the cond_br's merge block (undefined for top-of-stack).
-        merge_block: Id,
-    };
-
-    /// Selection blocks can't use early exits. Closing requires a "merge ladder"
-    /// of nested OpSelectionMerge instructions, one per pending merge.
-    selection: struct {
-        merge_stack: std.ArrayList(SelectionMerge) = .empty,
-    },
-    /// Loop blocks early-exit by jumping to the loop merge label.
-    loop: struct {
-        merges: std.ArrayList(Incoming) = .empty,
-        merge_block: Id,
-    },
-
-    fn deinit(block: *Block, gpa: Allocator) void {
-        switch (block.*) {
-            .selection => |*merge| merge.merge_stack.deinit(gpa),
-            .loop => |*merge| merge.merges.deinit(gpa),
-        }
-        block.* = undefined;
-    }
+const MergeBlock = struct {
+    incoming: BlockExit,
+    label: Id,
 };
 
 pub fn deinit(cg: *CodeGen) void {
     const gpa = cg.gpa;
-    cg.block_stack.deinit(gpa);
+    cg.merge_stack.deinit(gpa);
     cg.block_results.deinit(gpa);
     cg.args.deinit(gpa);
     cg.composite_limbs.deinit(gpa);
     cg.tracked_allocas.deinit(gpa);
     cg.inst_results.deinit(gpa);
-    cg.loop_switches.deinit(gpa);
     cg.id_scratch.deinit(gpa);
     cg.prologue.deinit(gpa);
     cg.body.deinit(gpa);
-
     cg.navs.deinit(gpa);
     cg.externs.deinit(gpa);
-
     cg.module.deinit(gpa);
-
     cg.struct_types.deinit(gpa);
     cg.block_var_ids.deinit(gpa);
     cg.builtins.deinit(gpa);
-
     for (cg.entry_points.items) |ep| gpa.free(ep.name);
     cg.entry_points.deinit(gpa);
 }
@@ -210,7 +178,7 @@ pub fn generate(
     const root_block_id = cg.allocId();
     try cg.prologue.emit(gpa, .OpLabel, .{ .id_result = root_block_id });
     cg.block_label = root_block_id;
-    _ = try cg.genStructuredBody(.selection, cg.air.getMainBody());
+    _ = try cg.genStructuredBody(cg.air.getMainBody());
     try cg.body.emit(gpa, .OpUnreachable, {});
     try cg.body.emit(gpa, .OpFunctionEnd, {});
 
@@ -3922,9 +3890,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) Error!void {
         .union_from_enum => try cg.airBitCast(inst),
         .block => try cg.airBlock(inst),
         .loop => return cg.airLoop(inst),
-        // For now just ignore this instruction. This effectively falls back on the old implementation,
-        // this doesn't change anything for us.
-        .repeat => return,
+        .repeat => return cg.airRepeat(inst),
         .br => return cg.airBr(inst),
         .trap, .unreach => return cg.airUnreach(),
         .breakpoint => return,
@@ -3958,8 +3924,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) Error!void {
         .cmp_vector => try cg.airVectorCmp(inst),
         .cond_br => return cg.airCondBr(inst),
         .switch_br => return cg.airSwitchBr(inst),
-        .loop_switch_br => return cg.airLoopSwitchBr(inst),
-        .switch_dispatch => return cg.airSwitchDispatch(inst),
+        .loop_switch_br, .switch_dispatch => unreachable,
         .@"try" => try cg.airTry(inst),
         .dbg_stmt => return cg.airDbgStmt(inst),
         .dbg_empty_stmt => return,
@@ -4000,7 +3965,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) Error!void {
         .ptr_slice_len_ptr => try cg.airStructFieldPtrIndex(inst, 1),
         .ptr_slice_ptr_ptr => try cg.airStructFieldPtrIndex(inst, 0),
         .array_elem_val => try cg.airArrayElemVal(inst),
-        .slice_elem_val => try cg.airSliceElemVal(inst),
+        .slice_elem_val => unreachable,
         .slice_elem_ptr => try cg.airSliceElemPtr(inst),
         .ptr_elem_val => try cg.airPtrElemVal(inst),
         .ptr_elem_ptr => try cg.airPtrElemPtr(inst),
@@ -5154,33 +5119,34 @@ fn airLoop(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const merge_label = cg.allocId();
     const continue_label = cg.allocId();
 
-    // The back-edge must point to the loop header, so generate a separate block for the
-    // loop header so that we don't accidentally include some instructions from there
-    // in the loop.
-
     try cg.body.emit(gpa, .OpBranch, .{ .target_label = header_label });
     try cg.beginSpvBlock(header_label);
-
-    // Emit loop header and jump to loop body
     try cg.body.emit(gpa, .OpLoopMerge, .{
         .merge_block = merge_label,
         .continue_target = continue_label,
         .loop_control = .{},
     });
-
     try cg.body.emit(gpa, .OpBranch, .{ .target_label = body_label });
-
     try cg.beginSpvBlock(body_label);
 
-    const next_block = try cg.genStructuredBody(.{ .loop = .{
-        .merge_label = merge_label,
-        .continue_label = continue_label,
-    } }, block.body);
-    try cg.structuredBreak(next_block);
+    const next_block = try cg.genStructuredBody(block.body);
+    const loop_id = try cg.constInt(.u32, @backingInt(inst));
+    const repeat_loop = try cg.branchTargetEqual(next_block, loop_id);
+    try cg.body.emit(gpa, .OpBranchConditional, .{
+        .condition = repeat_loop,
+        .true_label = continue_label,
+        .false_label = merge_label,
+    });
 
     try cg.beginSpvBlock(continue_label);
-
     try cg.body.emit(gpa, .OpBranch, .{ .target_label = header_label });
+    try cg.beginSpvBlock(merge_label);
+    try cg.structuredBreak(next_block);
+}
+
+fn airRepeat(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const loop_inst = cg.air.instructions.items(.data)[@backingInt(inst)].repeat.loop_inst;
+    try cg.structuredBreak(try cg.constInt(.u32, @backingInt(loop_inst)));
 }
 
 fn accessChainId(
@@ -5287,12 +5253,11 @@ fn airBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
 
     if (operand_ty.hasRuntimeBits(zcu)) {
         const operand_id = try cg.resolve(br.operand);
-        const block_result_var_id = cg.block_results.get(br.block_inst).?;
-        try cg.store(operand_ty, block_result_var_id, operand_id, .{});
+        const result = cg.block_results.get(br.block_inst).?;
+        try cg.store(operand_ty, result, operand_id, .{});
     }
 
-    const next_block = try cg.constInt(.u32, @backingInt(br.block_inst));
-    try cg.structuredBreak(next_block);
+    try cg.structuredBreak(try cg.constInt(.u32, @backingInt(br.block_inst)));
 }
 
 fn airUnreach(cg: *CodeGen) !void {
@@ -5838,10 +5803,10 @@ fn airCondBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
     });
 
     try cg.beginSpvBlock(then_label);
-    const then_next = try cg.genStructuredBody(.selection, then_body);
-    const then_incoming: Block.Incoming = .{
-        .src_label = cg.block_label,
-        .next_block = then_next,
+    const then_next = try cg.genStructuredBody(then_body);
+    const then_incoming: BlockExit = .{
+        .predecessor = cg.block_label,
+        .target = then_next,
     };
 
     if (!cg.block_terminated) {
@@ -5849,10 +5814,10 @@ fn airCondBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
     }
 
     try cg.beginSpvBlock(else_label);
-    const else_next = try cg.genStructuredBody(.selection, else_body);
-    const else_incoming: Block.Incoming = .{
-        .src_label = cg.block_label,
-        .next_block = else_next,
+    const else_next = try cg.genStructuredBody(else_body);
+    const else_incoming: BlockExit = .{
+        .predecessor = cg.block_label,
+        .target = else_next,
     };
 
     if (!cg.block_terminated) {
@@ -5947,7 +5912,7 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
         }
     }
 
-    var incoming_structured_blocks: std.ArrayList(Block.Incoming) = .empty;
+    var incoming_structured_blocks: std.ArrayList(BlockExit) = .empty;
     defer incoming_structured_blocks.deinit(gpa);
     try incoming_structured_blocks.ensureUnusedCapacity(gpa, num_cases + 1);
 
@@ -6035,10 +6000,10 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
 
         try cg.beginSpvBlock(label);
 
-        const next_block = try cg.genStructuredBody(.selection, case.body);
+        const next_block = try cg.genStructuredBody(case.body);
         incoming_structured_blocks.appendAssumeCapacity(.{
-            .src_label = cg.block_label,
-            .next_block = next_block,
+            .predecessor = cg.block_label,
+            .target = next_block,
         });
 
         try cg.body.emit(gpa, .OpBranch, .{ .target_label = merge_label });
@@ -6051,10 +6016,10 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
     };
     try cg.beginSpvBlock(default_label);
     if (else_body.len != 0) {
-        const next_block = try cg.genStructuredBody(.selection, else_body);
+        const next_block = try cg.genStructuredBody(else_body);
         incoming_structured_blocks.appendAssumeCapacity(.{
-            .src_label = cg.block_label,
-            .next_block = next_block,
+            .predecessor = cg.block_label,
+            .target = next_block,
         });
 
         try cg.body.emit(gpa, .OpBranch, .{ .target_label = merge_label });
@@ -6065,273 +6030,6 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
     try cg.beginSpvBlock(merge_label);
     const next_block = try cg.structuredNextBlock(incoming_structured_blocks.items);
     try cg.structuredBreak(next_block);
-}
-
-fn airLoopSwitchBr(cg: *CodeGen, inst: Air.Inst.Index) !void {
-    const gpa = cg.gpa;
-    const zcu = cg.zcu;
-    const target = cg.zcu.getTarget();
-    const switch_br = cg.air.unwrapSwitch(inst);
-    const cond_ty = cg.typeOf(switch_br.operand);
-    const initial_cond = try cg.resolve(switch_br.operand);
-    var initial_cond_indirect = try cg.convertToIndirect(cond_ty, initial_cond);
-
-    const cond_words: u32 = switch (cond_ty.zigTypeTag(zcu)) {
-        .bool, .error_set => 1,
-        .int => blk: {
-            const bits = cond_ty.intInfo(zcu).bits;
-            const backing_bits, const big_int = cg.backingIntBits(bits);
-            if (big_int) return cg.todo("implement composite int loop switch", .{});
-            break :blk if (backing_bits <= 32) 1 else 2;
-        },
-        .@"enum" => blk: {
-            const int_ty = cond_ty.backingIntType(zcu);
-            const int_info = int_ty.intInfo(zcu);
-            const backing_bits, const big_int = cg.backingIntBits(int_info.bits);
-            if (big_int) return cg.todo("implement composite int loop switch", .{});
-            break :blk if (backing_bits <= 32) 1 else 2;
-        },
-        .pointer => blk: {
-            initial_cond_indirect = try cg.intFromPtr(initial_cond_indirect);
-            break :blk target.ptrBitWidth() / 32;
-        },
-        else => return cg.todo("implement loop switch for type {s}", .{@tagName(cond_ty.zigTypeTag(zcu))}),
-    };
-
-    const cond_ty_id = try cg.resolveType(cond_ty, .indirect);
-    const cond_var = try cg.alloc(cond_ty_id, null);
-    try cg.store(cond_ty, cond_var, initial_cond_indirect, .{});
-
-    const num_cases = switch_br.cases_len;
-
-    var num_conditions: u32 = 0;
-    var last_range_case: ?u32 = null;
-    {
-        var it = switch_br.iterateCases();
-        while (it.next()) |case| {
-            if (case.ranges.len > 0) {
-                last_range_case = case.idx;
-            } else {
-                num_conditions += @intCast(case.items.len);
-            }
-        }
-    }
-
-    const case_labels = cg.allocIds(num_cases);
-    const default_label = cg.allocId();
-    const switch_default = if (last_range_case != null) cg.allocId() else default_label;
-
-    const header_label = cg.allocId();
-    const loop_merge = cg.allocId();
-    const continue_label = cg.allocId();
-    const switch_merge = cg.allocId();
-    const body_label = cg.allocId();
-
-    // switch_dispatch signals "continue the loop" by using this sentinel as the
-    // next_block in structuredBreak. at switch_merge, a phi + comparison distinguishes
-    // dispatch (continue) from break (exit)
-    const dispatch_sentinel = try cg.constInt(.u32, @backingInt(inst));
-
-    try cg.loop_switches.putNoClobber(gpa, inst, .{
-        .cond_var = cond_var,
-        .continue_label = dispatch_sentinel,
-    });
-    defer assert(cg.loop_switches.remove(inst));
-
-    try cg.body.emit(gpa, .OpBranch, .{ .target_label = header_label });
-    try cg.beginSpvBlock(header_label);
-
-    try cg.body.emit(gpa, .OpLoopMerge, .{
-        .merge_block = loop_merge,
-        .continue_target = continue_label,
-        .loop_control = .{},
-    });
-
-    try cg.body.emit(gpa, .OpBranch, .{ .target_label = body_label });
-    try cg.beginSpvBlock(body_label);
-
-    const cond = try cg.load(cond_ty, cond_var, .{});
-    const cond_indirect = try cg.convertToIndirect(cond_ty, cond);
-
-    try cg.body.emit(gpa, .OpSelectionMerge, .{
-        .merge_block = switch_merge,
-        .selection_control = .{},
-    });
-
-    try cg.body.emitRaw(gpa, .OpSwitch, 2 + (cond_words + 1) * num_conditions);
-    cg.body.writeOperand(Id, cond_indirect);
-    cg.body.writeOperand(Id, switch_default);
-
-    // Emit the non-range cases into the OpSwitch.
-    // Cases with ranges are handled by the conditional chain below.
-    {
-        var it = switch_br.iterateCases();
-        while (it.next()) |case| {
-            if (case.ranges.len > 0) continue;
-            const label = case_labels.at(case.idx);
-
-            for (case.items) |item| {
-                const int_lit = cg.switchLiteralInt(cond_ty, cond_words, item);
-                cg.body.writeOperand(spec.LiteralContextDependentNumber, int_lit);
-                cg.body.writeOperand(Id, label);
-            }
-        }
-    }
-
-    var incoming_structured_blocks: std.ArrayList(Block.Incoming) = .empty;
-    defer incoming_structured_blocks.deinit(gpa);
-    try incoming_structured_blocks.ensureUnusedCapacity(gpa, num_cases + 1);
-
-    if (last_range_case != null) {
-        const cond_tmp: Temporary = .init(cond_ty, cond);
-        const bool_ty_id = try cg.resolveType(.bool, .direct);
-
-        try cg.beginSpvBlock(switch_default);
-
-        var it_range = switch_br.iterateCases();
-        while (it_range.next()) |case| {
-            if (case.ranges.len == 0) continue;
-
-            var case_cond: ?Id = null;
-
-            for (case.items) |item| {
-                const item_tmp: Temporary = cg.temporary(cg.typeOf(item), try cg.resolve(item));
-                const eq = try (try cg.cmp(.eq, cond_tmp, item_tmp)).materialize(cg);
-                case_cond = if (case_cond) |prev| blk: {
-                    const combined = cg.allocId();
-                    try cg.body.emit(gpa, .OpLogicalOr, .{
-                        .id_result_type = bool_ty_id,
-                        .id_result = combined,
-                        .operand_1 = prev,
-                        .operand_2 = eq,
-                    });
-                    break :blk combined;
-                } else eq;
-            }
-
-            for (case.ranges) |range| {
-                const lo_tmp: Temporary = cg.temporary(cg.typeOf(range[0]), try cg.resolve(range[0]));
-                const hi_tmp: Temporary = cg.temporary(cg.typeOf(range[1]), try cg.resolve(range[1]));
-                const ge = try (try cg.cmp(.gte, cond_tmp, lo_tmp)).materialize(cg);
-                const le = try (try cg.cmp(.lte, cond_tmp, hi_tmp)).materialize(cg);
-                const in_range = cg.allocId();
-                try cg.body.emit(gpa, .OpLogicalAnd, .{
-                    .id_result_type = bool_ty_id,
-                    .id_result = in_range,
-                    .operand_1 = ge,
-                    .operand_2 = le,
-                });
-                case_cond = if (case_cond) |prev| blk: {
-                    const combined = cg.allocId();
-                    try cg.body.emit(gpa, .OpLogicalOr, .{
-                        .id_result_type = bool_ty_id,
-                        .id_result = combined,
-                        .operand_1 = prev,
-                        .operand_2 = in_range,
-                    });
-                    break :blk combined;
-                } else in_range;
-            }
-
-            const case_label = case_labels.at(case.idx);
-            const is_last = case.idx == last_range_case.?;
-            const next_check = if (is_last) default_label else cg.allocId();
-
-            try cg.body.emit(gpa, .OpSelectionMerge, .{
-                .merge_block = next_check,
-                .selection_control = .{},
-            });
-
-            try cg.body.emit(gpa, .OpBranchConditional, .{
-                .condition = case_cond.?,
-                .true_label = case_label,
-                .false_label = next_check,
-            });
-
-            if (!is_last) {
-                try cg.beginSpvBlock(next_check);
-            }
-        }
-    }
-
-    {
-        var it = switch_br.iterateCases();
-        while (it.next()) |case| {
-            const label = case_labels.at(case.idx);
-            try cg.beginSpvBlock(label);
-
-            const next_block = try cg.genStructuredBody(.selection, case.body);
-            incoming_structured_blocks.appendAssumeCapacity(.{
-                .src_label = cg.block_label,
-                .next_block = next_block,
-            });
-            try cg.body.emit(gpa, .OpBranch, .{ .target_label = switch_merge });
-        }
-    }
-
-    const else_body = blk: {
-        var it_else = switch_br.iterateCases();
-        while (it_else.next()) |_| {}
-        break :blk it_else.elseBody();
-    };
-    try cg.beginSpvBlock(default_label);
-    if (else_body.len != 0) {
-        const next_block = try cg.genStructuredBody(.selection, else_body);
-        incoming_structured_blocks.appendAssumeCapacity(.{
-            .src_label = cg.block_label,
-            .next_block = next_block,
-        });
-        try cg.body.emit(gpa, .OpBranch, .{ .target_label = switch_merge });
-    } else {
-        try cg.body.emit(gpa, .OpUnreachable, {});
-    }
-
-    try cg.beginSpvBlock(switch_merge);
-    const next_block = try cg.structuredNextBlock(incoming_structured_blocks.items);
-
-    const is_dispatch = cg.allocId();
-    const bool_ty_id = try cg.resolveType(.bool, .direct);
-    try cg.body.emit(gpa, .OpIEqual, .{
-        .id_result_type = bool_ty_id,
-        .id_result = is_dispatch,
-        .operand_1 = next_block,
-        .operand_2 = dispatch_sentinel,
-    });
-
-    const dispatch_check_merge = cg.allocId();
-    try cg.body.emit(gpa, .OpSelectionMerge, .{
-        .merge_block = dispatch_check_merge,
-        .selection_control = .{},
-    });
-    const exit_block = cg.allocId();
-    try cg.body.emit(gpa, .OpBranchConditional, .{
-        .condition = is_dispatch,
-        .true_label = dispatch_check_merge,
-        .false_label = exit_block,
-    });
-
-    try cg.beginSpvBlock(exit_block);
-    try cg.body.emit(gpa, .OpBranch, .{ .target_label = loop_merge });
-
-    try cg.beginSpvBlock(dispatch_check_merge);
-    try cg.body.emit(gpa, .OpBranch, .{ .target_label = continue_label });
-
-    try cg.beginSpvBlock(continue_label);
-    try cg.body.emit(gpa, .OpBranch, .{ .target_label = header_label });
-
-    try cg.beginSpvBlock(loop_merge);
-    try cg.structuredBreak(next_block);
-}
-
-fn airSwitchDispatch(cg: *CodeGen, inst: Air.Inst.Index) !void {
-    const br = cg.air.instructions.items(.data)[@backingInt(inst)].br;
-    const loop_switch = cg.loop_switches.get(br.block_inst).?;
-    const cond_ty = cg.typeOf(br.operand);
-    const operand = try cg.resolve(br.operand);
-    const operand_indirect = try cg.convertToIndirect(cond_ty, operand);
-
-    try cg.store(cond_ty, loop_switch.cond_var, operand_indirect, .{});
-    try cg.structuredBreak(loop_switch.continue_label);
 }
 
 /// Returns the OpSwitch literal int corresponding to ref (case of the switch)
@@ -7430,152 +7128,77 @@ fn airWrapErrUnionErr(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
     return try cg.constructComposite(err_union_ty_id, &members);
 }
 
-/// Given a slice of incoming block connections, returns the block-id of the next
-/// block to jump to. This function emits instructions, so it should be emitted
-/// inside the merge block of the block.
-/// This function should only be called with structured control flow generation.
-fn structuredNextBlock(cg: *CodeGen, incoming: []const Block.Incoming) !Id {
+fn branchTargetEqual(cg: *CodeGen, lhs: Id, rhs: Id) !Id {
+    const result_ty_id = try cg.resolveType(.bool, .direct);
+    const result_id = cg.allocId();
+    try cg.body.emit(cg.gpa, .OpIEqual, .{
+        .id_result_type = result_ty_id,
+        .id_result = result_id,
+        .operand_1 = lhs,
+        .operand_2 = rhs,
+    });
+    return result_id;
+}
+
+fn structuredNextBlock(cg: *CodeGen, incoming: []const BlockExit) !Id {
+    const target = incoming[0].target;
+    for (incoming[1..]) |edge| {
+        if (edge.target != target) break;
+    } else return target;
+
     const result_id = cg.allocId();
     const block_id_ty_id = try cg.resolveType(.u32, .direct);
-    try cg.body.emitRaw(cg.gpa, .OpPhi, @intCast(2 + incoming.len * 2)); // result type + result + variable/parent...
+    try cg.body.emitRaw(cg.gpa, .OpPhi, @intCast(2 + incoming.len * 2));
     cg.body.writeOperand(Id, block_id_ty_id);
     cg.body.writeOperand(Id, result_id);
 
     for (incoming) |incoming_block| {
-        cg.body.writeOperand(spec.PairIdRefIdRef, .{ incoming_block.next_block, incoming_block.src_label });
+        cg.body.writeOperand(spec.PairIdRefIdRef, .{
+            incoming_block.target,
+            incoming_block.predecessor,
+        });
     }
 
     return result_id;
 }
 
-/// Jumps to the block with the target block-id. This function must only be called when
-/// terminating a body, there should be no instructions after it.
-/// This function should only be called with structured control flow generation.
 fn structuredBreak(cg: *CodeGen, target_block: Id) !void {
     if (cg.block_terminated) return;
 
     const gpa = cg.gpa;
-    const sblock = cg.block_stack.last().?;
-    const merge_block = switch (sblock.*) {
-        .selection => |*merge| blk: {
-            const merge_label = cg.allocId();
-            try merge.merge_stack.append(gpa, .{
-                .incoming = .{
-                    .src_label = cg.block_label,
-                    .next_block = target_block,
-                },
-                .merge_block = merge_label,
-            });
-            break :blk merge_label;
+    const merge_block = cg.allocId();
+    try cg.merge_stack.append(gpa, .{
+        .incoming = .{
+            .predecessor = cg.block_label,
+            .target = target_block,
         },
-        // Loop blocks do not end in a break. Not through a direct break,
-        // and also not through another instruction like cond_br or unreachable (these
-        // situations are replaced by `cond_br` in sema, or there is a `block` instruction
-        // placed around them).
-        .loop => unreachable,
-    };
+        .label = merge_block,
+    });
 
     try cg.body.emit(gpa, .OpBranch, .{ .target_label = merge_block });
 }
 
-/// Generate a body in a way that exits the body using only structured constructs.
-/// Returns the block-id of the next block to jump to. After this function, a jump
-/// should still be emitted to the block that should follow this structured body.
-/// This function should only be called with structured control flow generation.
-fn genStructuredBody(
-    cg: *CodeGen,
-    /// This parameter defines the method that this structured body is exited with.
-    block_merge_type: union(enum) {
-        /// Using selection; early exits from this body are surrounded with
-        /// if() statements.
-        selection,
-        /// Using loops; loops can be early exited by jumping to the merge block at
-        /// any time.
-        loop: struct {
-            merge_label: Id,
-            continue_label: Id,
-        },
-    },
-    body: []const Air.Inst.Index,
-) !Id {
-    const gpa = cg.gpa;
+fn genStructuredBody(cg: *CodeGen, body: []const Air.Inst.Index) !Id {
+    const first_merge = cg.merge_stack.items.len;
+    defer cg.merge_stack.shrinkRetainingCapacity(first_merge);
+    for (body) |inst| try cg.genInst(inst);
 
-    var sblock: Block = switch (block_merge_type) {
-        .loop => |merge| .{ .loop = .{
-            .merge_block = merge.merge_label,
-        } },
-        .selection => .{ .selection = .{} },
-    };
-    defer sblock.deinit(gpa);
-
-    {
-        try cg.block_stack.append(gpa, &sblock);
-        defer _ = cg.block_stack.pop();
-        for (body) |inst| try cg.genInst(inst);
+    if (cg.merge_stack.items.len == first_merge) {
+        try cg.beginSpvBlock(cg.allocId());
+        return cg.constUndef(try cg.resolveType(.u32, .direct));
     }
 
-    switch (sblock) {
-        .selection => |merge| {
-            // Now generate the merge block for all merges that
-            // still need to be performed.
-            const merge_stack = merge.merge_stack.items;
-
-            // If no merges on the stack, this block didn't generate any jumps (all paths
-            // ended with a return or an unreachable). In that case, we don't need to do
-            // any merging.
-            if (merge_stack.len == 0) {
-                // We still need to return a value of a next block to jump to.
-                // For example, if we have code like
-                //  if (x) {
-                //    if (y) return else return;
-                //  } else {}
-                // then we still need the outer to have an OpSelectionMerge and consequently
-                // a phi node. In that case we can just return bogus, since we know that its
-                // path will never be taken.
-
-                // Make sure that we are still in a block when exiting the function.
-                // TODO: Can we get rid of that?
-                try cg.beginSpvBlock(cg.allocId());
-                const block_id_ty_id = try cg.resolveType(.u32, .direct);
-                return try cg.constUndef(block_id_ty_id);
-            }
-
-            // The top-most merge actually only has a single source, the
-            // final jump of the block, or the merge block of a sub-block, cond_br,
-            // or loop. Therefore we just need to generate a block with a jump to the
-            // next merge block.
-            try cg.beginSpvBlock(merge_stack[merge_stack.len - 1].merge_block);
-
-            // Now generate a merge ladder for the remaining merges in the stack.
-            var incoming: Block.Incoming = .{
-                .src_label = cg.block_label,
-                .next_block = merge_stack[merge_stack.len - 1].incoming.next_block,
-            };
-            var i = merge_stack.len - 1;
-            while (i > 0) {
-                i -= 1;
-                const step = merge_stack[i];
-
-                try cg.body.emit(gpa, .OpBranch, .{ .target_label = step.merge_block });
-                try cg.beginSpvBlock(step.merge_block);
-                const next_block = try cg.structuredNextBlock(&.{ incoming, step.incoming });
-                incoming = .{
-                    .src_label = step.merge_block,
-                    .next_block = next_block,
-                };
-            }
-
-            return incoming.next_block;
-        },
-        .loop => |merge| {
-            // Close the loop by jumping to the continue label
-
-            try cg.body.emit(gpa, .OpBranch, .{ .target_label = block_merge_type.loop.continue_label });
-            // For blocks we must simple merge all the incoming blocks to get the next block.
-            try cg.beginSpvBlock(merge.merge_block);
-            return try cg.structuredNextBlock(merge.merges.items);
-        },
+    const last = cg.merge_stack.pop().?;
+    try cg.beginSpvBlock(last.label);
+    var next_block = last.incoming.target;
+    while (cg.merge_stack.items.len > first_merge) {
+        const step = cg.merge_stack.pop().?;
+        const incoming: BlockExit = .{ .predecessor = cg.block_label, .target = next_block };
+        try cg.body.emit(cg.gpa, .OpBranch, .{ .target_label = step.label });
+        try cg.beginSpvBlock(step.label);
+        next_block = try cg.structuredNextBlock(&.{ incoming, step.incoming });
     }
+    return next_block;
 }
 
 fn airStructFieldPtr(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
@@ -7595,94 +7218,48 @@ fn airStructFieldPtr(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
 }
 
 fn lowerBlock(cg: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index) !?Id {
-    // In AIR, a block doesn't really define an entry point like a block, but
-    // more like a scope that breaks can jump out of and "return" a value from.
-    // This cannot be directly modelled in SPIR-V, so in a block instruction,
-    // we're going to split up the current block by first generating the code
-    // of the block, then a label, and then generate the rest of the current
-    // ir.Block in a different SPIR-V block.
-
     const gpa = cg.gpa;
     const zcu = cg.zcu;
     const ty = cg.typeOfIndex(inst);
-    const have_block_result = ty.hasRuntimeBits(zcu);
-
-    const maybe_block_result_var_id = if (have_block_result) blk: {
-        const ty_id = try cg.resolveType(ty, .indirect);
-        const block_result_var_id = try cg.alloc(ty_id, null);
-        try cg.block_results.putNoClobber(gpa, inst, block_result_var_id);
-        break :blk block_result_var_id;
+    const result = if (ty.hasRuntimeBits(zcu)) result: {
+        const id = try cg.alloc(try cg.resolveType(ty, .indirect), null);
+        try cg.block_results.putNoClobber(gpa, inst, id);
+        break :result id;
     } else null;
-    defer if (have_block_result) assert(cg.block_results.remove(inst));
+    defer if (result != null) {
+        _ = cg.block_results.remove(inst);
+    };
 
-    const next_block = try cg.genStructuredBody(.selection, body);
-
-    // When encountering a block instruction, we are always at least in the function's scope,
-    // so there always has to be another entry.
-    assert(cg.block_stack.items.len > 0);
-
-    // Check if the target of the branch was this current block.
-    const this_block = try cg.constInt(.u32, @backingInt(inst));
-    const jump_to_this_block_id = cg.allocId();
-    const bool_ty_id = try cg.resolveType(.bool, .direct);
-    try cg.body.emit(gpa, .OpIEqual, .{
-        .id_result_type = bool_ty_id,
-        .id_result = jump_to_this_block_id,
-        .operand_1 = next_block,
-        .operand_2 = this_block,
-    });
-
-    const sblock = cg.block_stack.last().?;
-
+    const next_block = try cg.genStructuredBody(body);
     if (ty.isNoReturn(zcu)) {
-        // If this block is noreturn, this instruction is the last of a block,
-        // and we must simply jump to the block's merge unconditionally.
         try cg.structuredBreak(next_block);
-    } else {
-        switch (sblock.*) {
-            .selection => |*merge| {
-                // To jump out of a selection block, push a new entry onto its merge stack and
-                // generate a conditional branch to there and to the instructions following this block.
-                const merge_label = cg.allocId();
-                const then_label = cg.allocId();
-                try cg.body.emit(gpa, .OpSelectionMerge, .{
-                    .merge_block = merge_label,
-                    .selection_control = .{},
-                });
-                try cg.body.emit(gpa, .OpBranchConditional, .{
-                    .condition = jump_to_this_block_id,
-                    .true_label = then_label,
-                    .false_label = merge_label,
-                });
-                try merge.merge_stack.append(gpa, .{
-                    .incoming = .{
-                        .src_label = cg.block_label,
-                        .next_block = next_block,
-                    },
-                    .merge_block = merge_label,
-                });
-
-                try cg.beginSpvBlock(then_label);
-            },
-            .loop => |*merge| {
-                // To jump out of a loop block, generate a conditional that exits the block
-                // to the loop merge if the target ID is not the one of this block.
-                const continue_label = cg.allocId();
-                try cg.body.emit(gpa, .OpBranchConditional, .{
-                    .condition = jump_to_this_block_id,
-                    .true_label = continue_label,
-                    .false_label = merge.merge_block,
-                });
-                try merge.merges.append(gpa, .{
-                    .src_label = cg.block_label,
-                    .next_block = next_block,
-                });
-                try cg.beginSpvBlock(continue_label);
-            },
-        }
+        return null;
     }
 
-    if (maybe_block_result_var_id) |block_result_var_id| {
+    const target = try cg.constInt(.u32, @backingInt(inst));
+    const jump_to_this_block_id = try cg.branchTargetEqual(next_block, target);
+    const merge_label = cg.allocId();
+    const then_label = cg.allocId();
+    try cg.body.emit(gpa, .OpSelectionMerge, .{
+        .merge_block = merge_label,
+        .selection_control = .{},
+    });
+    try cg.body.emit(gpa, .OpBranchConditional, .{
+        .condition = jump_to_this_block_id,
+        .true_label = then_label,
+        .false_label = merge_label,
+    });
+    try cg.merge_stack.append(gpa, .{
+        .incoming = .{
+            .predecessor = cg.block_label,
+            .target = next_block,
+        },
+        .label = merge_label,
+    });
+
+    try cg.beginSpvBlock(then_label);
+
+    if (result) |block_result_var_id| {
         return try cg.load(ty, block_result_var_id, .{});
     }
 
@@ -7902,23 +7479,6 @@ fn airArrayElemVal(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
     // We have to convert the type to direct.
 
     return try cg.convertToDirect(elem_ty, result_id);
-}
-
-fn airSliceElemVal(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
-    const zcu = cg.zcu;
-    const bin_op = cg.air.instructions.items(.data)[@backingInt(inst)].bin_op;
-    const slice_ty = cg.typeOf(bin_op.lhs);
-    if (!slice_ty.isVolatilePtr(zcu) and cg.liveness.isUnused(inst)) return null;
-
-    const slice_id = try cg.resolve(bin_op.lhs);
-    const index_id = try cg.resolve(bin_op.rhs);
-
-    const ptr_ty = slice_ty.slicePtrFieldType(zcu);
-    const ptr_ty_id = try cg.resolveType(ptr_ty, .direct);
-
-    const slice_ptr = try cg.extractField(ptr_ty, slice_id, 0);
-    const elem_ptr = try cg.ptrAccessChain(ptr_ty.ptrAddressSpace(zcu), ptr_ty_id, slice_ptr, index_id, &.{});
-    return try cg.load(slice_ty.childType(zcu), elem_ptr, .{ .is_volatile = slice_ty.isVolatilePtr(zcu) });
 }
 
 fn airSliceElemPtr(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
