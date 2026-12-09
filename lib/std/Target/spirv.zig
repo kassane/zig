@@ -1810,9 +1810,7 @@ pub const cpu = struct {
     pub const opengl_v4_6: CpuModel = .{
         .name = "opengl_v4_6",
         .llvm_name = null,
-        .features = featureSet(&[_]Feature{
-            .v1_4,
-        }),
+        .features = featureSet(&[_]Feature{}),
     };
     pub const v1_0: CpuModel = .{
         .name = "v1_0",

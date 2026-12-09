@@ -1,7 +1,7 @@
 #require no-matrix
-#zig build-obj {
+#zig build-exe {
 --name test
--target spirv32-opengl -fno-llvm
+-target spirv32-opengl -mcpu opengl_v4_6 -ofmt=spirv -fno-llvm
 -Mroot=test.zig
 #}
 
