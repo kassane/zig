@@ -18652,7 +18652,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const address_space: std.lang.AddressSpace = if (inst_data.flags.has_addrspace) blk: {
         const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
-        break :blk try sema.resolveAddressSpace(block, addrspace_src, ref, .pointer);
+        break :blk try sema.analyzeAsAddressSpace(block, addrspace_src, sema.resolveInst(ref), .pointer);
     } else if (elem_ty.zigTypeTag(zcu) == .@"fn" and target.cpu.arch == .avr) .flash else .generic;
 
     const bit_offset: u16 = if (inst_data.flags.has_bit_range) blk: {
@@ -20209,6 +20209,7 @@ fn zirReifyPointer(
     const attrs_coerced = try sema.coerce(block, attrs_ty, attrs_uncoerced, attrs_src);
     const attrs_val = try sema.resolveConstDefinedValue(block, attrs_src, attrs_coerced, .{ .simple = .pointer_attrs });
     const attrs = try sema.interpretStdLangType(block, attrs_src, attrs_val, std.lang.Type.Pointer.Attributes);
+    if (attrs.@"addrspace") |as| try sema.validateAddressSpace(block, attrs_src, as, .pointer);
 
     const @"align": Alignment = if (attrs.@"align") |bytes| a: {
         break :a try sema.validateAlign(block, attrs_src, bytes);
@@ -34510,48 +34511,47 @@ fn analyzeComptimeAlloc(
     }
 }
 
-fn resolveAddressSpace(
-    sema: *Sema,
-    block: *Block,
-    src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
-    ctx: std.Target.AddressSpaceContext,
-) !std.lang.AddressSpace {
-    const air_ref = sema.resolveInst(zir_ref);
-    return sema.analyzeAsAddressSpace(block, src, air_ref, ctx);
-}
-
-pub fn analyzeAsAddressSpace(
+fn analyzeAsAddressSpace(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
     air_ref: Air.Inst.Ref,
     ctx: std.Target.AddressSpaceContext,
 ) !std.lang.AddressSpace {
-    const pt = sema.pt;
     const addrspace_ty = try sema.getStdLangType(src, .AddressSpace);
     const coerced = try sema.coerce(block, addrspace_ty, air_ref, src);
     const addrspace_val = try sema.resolveConstDefinedValue(block, src, coerced, .{ .simple = .@"addrspace" });
     const address_space = try sema.interpretStdLangType(block, src, addrspace_val, std.lang.AddressSpace);
-    const target = pt.zcu.getTarget();
+    try sema.validateAddressSpace(block, src, address_space, ctx);
+    return address_space;
+}
 
-    if (!target.supportsAddressSpace(address_space, ctx)) {
-        // TODO error messages could be made more elaborate here
-        const entity = switch (ctx) {
-            .function => "functions",
-            .variable => "mutable values",
-            .constant => "constant values",
-            .pointer => "pointers",
-        };
+fn validateAddressSpace(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    address_space: std.lang.AddressSpace,
+    ctx: std.Target.AddressSpaceContext,
+) CompileError!void {
+    const target = sema.pt.zcu.getTarget();
+    if (target.supportsAddressSpace(address_space, ctx)) return;
+    if (!target.supportsAddressSpace(address_space, null)) {
         return sema.fail(
             block,
             src,
-            "{s} with address space '{s}' are not supported on {s}",
-            .{ entity, @tagName(address_space), @tagName(target.cpu.arch.family()) },
+            "address space {q} is not supported on {q}",
+            .{ @tagName(address_space), @tagName(target.cpu.arch.family()) },
         );
     }
-
-    return address_space;
+    return sema.fail(block, src, "address space {q} cannot be used for {s}", .{
+        @tagName(address_space),
+        switch (ctx) {
+            .function => "functions",
+            .variable => "mutable variables",
+            .constant => "constants",
+            .pointer => "pointers",
+        },
+    });
 }
 
 /// Used to convert a u64 value to a usize value, emitting a compile error if the number
