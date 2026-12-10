@@ -3785,8 +3785,15 @@ fn pointeeType(cg: *CodeGen, as: std.lang.AddressSpace, ty: Type, is_block_root:
         cg.resolveType(ty, if (as == .input and ty.toIntern() == .bool_type) .direct else .indirect);
 }
 
-fn convertLayout(cg: *CodeGen, dst_ty_id: Id, src_id: Id, src_ty_id: Id) !Id {
+fn convertLayout(cg: *CodeGen, ty: Type, dst_ty_id: Id, src_id: Id, src_ty_id: Id) Error!Id {
     if (dst_ty_id == src_ty_id) return src_id;
+    if (!cg.zcu.getTarget().cpu.has(.spirv, .v1_4)) {
+        var ac: AggregateCopy = .{ .dst_ty_id = dst_ty_id, .src_id = src_id };
+        defer ac.indices.deinit(cg.gpa);
+        try ac.copy(cg, ty);
+        return ac.dst_id orelse src_id;
+    }
+
     const id = cg.allocId();
     try cg.body.emit(cg.gpa, .OpCopyLogical, .{
         .id_result_type = dst_ty_id,
@@ -3795,6 +3802,68 @@ fn convertLayout(cg: *CodeGen, dst_ty_id: Id, src_id: Id, src_ty_id: Id) !Id {
     });
     return id;
 }
+
+const AggregateCopy = struct {
+    dst_ty_id: Id,
+    src_id: Id,
+    dst_id: ?Id = null,
+    indices: std.ArrayList(u32) = .empty,
+
+    fn copy(ac: *AggregateCopy, cg: *CodeGen, ty: Type) Error!void {
+        const zcu = cg.zcu;
+        const ip = &zcu.intern_pool;
+        switch (ty.zigTypeTag(zcu)) {
+            .array => {
+                const elem_ty = ty.childType(zcu);
+                for (0..ty.arrayLenIncludingSentinel(zcu)) |i| {
+                    try ac.indices.append(cg.gpa, @intCast(i));
+                    defer _ = ac.indices.pop();
+                    try ac.copy(cg, elem_ty);
+                }
+                return;
+            },
+            .@"struct" => {
+                const struct_ty = ip.loadStructType(ty.toIntern());
+                const field_types = struct_ty.field_types.get(ip);
+                if (struct_ty.layout != .@"bitpack") {
+                    var it = struct_ty.iterateRuntimeOrder(ip);
+                    var i: u32 = 0;
+                    while (it.next()) |field_index| {
+                        const field_ty: Type = .fromInterned(field_types[field_index]);
+                        if (!field_ty.hasRuntimeBits(zcu)) continue;
+                        try ac.indices.append(cg.gpa, i);
+                        defer _ = ac.indices.pop();
+                        try ac.copy(cg, field_ty);
+                        i += 1;
+                    }
+                    return;
+                }
+            },
+            .@"union" => if (zcu.typeToUnion(ty).?.layout != .@"bitpack") {
+                return cg.todo("layout conversion of non-bitpacked unions before SPIR-V 1.4", .{});
+            },
+            else => {},
+        }
+        if (ac.indices.items.len == 0) return;
+
+        const field = cg.allocId();
+        const result = cg.allocId();
+        try cg.body.emit(cg.gpa, .OpCompositeExtract, .{
+            .id_result_type = try cg.resolveType(ty, .indirect),
+            .id_result = field,
+            .composite = ac.src_id,
+            .indexes = ac.indices.items,
+        });
+        try cg.body.emit(cg.gpa, .OpCompositeInsert, .{
+            .id_result_type = ac.dst_ty_id,
+            .id_result = result,
+            .object = field,
+            .composite = ac.dst_id orelse try cg.constUndef(ac.dst_ty_id),
+            .indexes = ac.indices.items,
+        });
+        ac.dst_id = result;
+    }
+};
 
 fn load(cg: *CodeGen, value_ty: Type, ptr_id: Id, options: MemoryOptions) !Id {
     const zcu = cg.zcu;
@@ -3821,7 +3890,7 @@ fn load(cg: *CodeGen, value_ty: Type, ptr_id: Id, options: MemoryOptions) !Id {
     });
     if (repr == .direct) return loaded_id;
 
-    const result_id = try cg.convertLayout(bare_ty_id, loaded_id, load_ty_id);
+    const result_id = try cg.convertLayout(value_ty, bare_ty_id, loaded_id, load_ty_id);
     return try cg.convertToDirect(value_ty, result_id);
 }
 
@@ -3834,7 +3903,7 @@ fn store(cg: *CodeGen, value_ty: Type, ptr_id: Id, value_id: Id, options: Memory
         try cg.layoutType(value_ty, cg.block_var_ids.contains(ptr_id))
     else
         bare_ty_id;
-    const object_id = try cg.convertLayout(store_ty_id, bare_value_id, bare_ty_id);
+    const object_id = try cg.convertLayout(value_ty, store_ty_id, bare_value_id, bare_ty_id);
     try cg.body.emit(cg.gpa, .OpStore, .{
         .pointer = ptr_id,
         .object = object_id,
