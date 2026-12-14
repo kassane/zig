@@ -14,6 +14,7 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, Id) = .empty,
 externs: std.array_hash_map.Auto(InternPool.Nav.Index, Mir.Extern) = .empty,
 entry_points: std.ArrayList(Mir.EntryPoint) = .empty,
 struct_types: std.array_hash_map.Custom(StructType, Id, StructType.HashContext, true) = .empty,
+interface_structs: std.array_hash_map.Auto(InterfaceStruct.Key, InterfaceStruct) = .empty,
 /// SPIR-V ids of OpVariables whose pointee is a Block struct
 block_var_ids: std.AutoHashMapUnmanaged(Id, void) = .empty,
 builtins: std.AutoHashMapUnmanaged(struct { spec.BuiltIn, spec.StorageClass }, Id) = .empty,
@@ -79,6 +80,14 @@ const StructType = struct {
     };
 };
 
+const InterfaceStruct = struct {
+    id: Id,
+    forward_pointer: Id = .none,
+    defined: bool = false,
+
+    const Key = struct { ty: InternPool.Index, is_block_root: bool };
+};
+
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return comptime &.initMany(&.{
         .expand_bit_cast_safe,
@@ -129,6 +138,7 @@ pub fn deinit(cg: *CodeGen) void {
     cg.externs.deinit(gpa);
     cg.module.deinit(gpa);
     cg.struct_types.deinit(gpa);
+    cg.interface_structs.deinit(gpa);
     cg.block_var_ids.deinit(gpa);
     cg.builtins.deinit(gpa);
     for (cg.entry_points.items) |ep| gpa.free(ep.name);
@@ -540,6 +550,14 @@ pub fn arrayType(cg: *CodeGen, len_id: Id, child_ty_id: Id) !Id {
 }
 
 pub fn ptrType(cg: *CodeGen, child_ty_id: Id, storage_class: spec.StorageClass) !Id {
+    if (storage_class == .physical_storage_buffer) {
+        for (cg.interface_structs.values()) |layout| {
+            if (layout.id == child_ty_id and layout.forward_pointer != .none) {
+                return layout.forward_pointer;
+            }
+        }
+    }
+
     const result_id = cg.allocId();
     try cg.module.emit(cg.gpa, .OpTypePointer, .{
         .id_result = result_id,
@@ -587,7 +605,7 @@ pub fn structType(
 ///
 /// This is distinct from `resolveType` because SPIR-V forbids such decorations
 /// on the pointee of a Function-scope variable.
-pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
+pub fn resolveInterfaceType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
     const gpa = cg.gpa;
     const zcu = cg.zcu;
     const ip = &zcu.intern_pool;
@@ -597,9 +615,14 @@ pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
             const struct_type = ip.loadStructType(ty.toIntern());
             if (struct_type.layout == .@"bitpack") return cg.resolveType(ty, .indirect);
 
+            const key: InterfaceStruct.Key = .{ .ty = ty.toIntern(), .is_block_root = is_block_root };
+            const entry = try cg.interface_structs.getOrPut(gpa, key);
+            if (entry.found_existing) return entry.value_ptr.id;
+            const id = cg.allocId();
+            entry.value_ptr.* = .{ .id = id };
+
             var member_types: std.ArrayList(Id) = .empty;
             defer member_types.deinit(gpa);
-            const id = cg.allocId();
             if (is_block_root) try cg.decorate(id, .block);
             var it = struct_type.iterateRuntimeOrder(ip);
             while (it.next()) |field_index| {
@@ -608,12 +631,23 @@ pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
                 try cg.decorateMember(id, @intCast(member_types.items.len), .{ .offset = .{
                     .byte_offset = @intCast(ty.structFieldOffset(field_index, zcu)),
                 } });
-                try member_types.append(gpa, try cg.layoutType(field_ty, false));
+                try member_types.append(gpa, try cg.resolveInterfaceType(field_ty, false));
             }
             try cg.module.emit(gpa, .OpTypeStruct, .{
                 .id_result = id,
                 .id_ref = member_types.items,
             });
+
+            const interface = cg.interface_structs.getPtr(key).?;
+            interface.defined = true;
+            if (interface.forward_pointer != .none) {
+                try cg.module.emit(gpa, .OpTypePointer, .{
+                    .id_result = interface.forward_pointer,
+                    .storage_class = .physical_storage_buffer,
+                    .type = id,
+                });
+            }
+
             break :id id;
         },
         .@"union" => id: {
@@ -633,13 +667,13 @@ pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
                 try cg.decorateMember(id, layout.tag_index, .{ .offset = .{
                     .byte_offset = @intCast(ty.unionGetLayout(zcu).tagOffset()),
                 } });
-                member_types[layout.tag_index] = try cg.layoutType(tag_ty, false);
+                member_types[layout.tag_index] = try cg.resolveInterfaceType(tag_ty, false);
             }
             if (layout.payload_size != 0) {
                 try cg.decorateMember(id, layout.payload_index, .{ .offset = .{
                     .byte_offset = @intCast(ty.unionGetLayout(zcu).payloadOffset()),
                 } });
-                member_types[layout.payload_index] = try cg.layoutType(layout.payload_ty, false);
+                member_types[layout.payload_index] = try cg.resolveInterfaceType(layout.payload_ty, false);
             }
             if (layout.payload_padding_size != 0) {
                 const len_id = try cg.constInt(.u32, layout.payload_padding_size);
@@ -661,7 +695,7 @@ pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
         },
         .array => id: {
             const elem_ty = ty.childType(zcu);
-            const elem_ty_id = try cg.layoutType(elem_ty, is_block_root);
+            const elem_ty_id = try cg.resolveInterfaceType(elem_ty, is_block_root);
             const total_len = std.math.cast(u32, ty.arrayLenIncludingSentinel(zcu)) orelse
                 return cg.fail("array type of {} elements is too large", .{ty.arrayLenIncludingSentinel(zcu)});
             const id = try cg.arrayType(try cg.constInt(.u32, total_len), elem_ty_id);
@@ -674,7 +708,7 @@ pub fn layoutType(cg: *CodeGen, ty: Type, is_block_root: bool) Error!Id {
         },
         .spirv => if (ty.isSpirvRuntimeArray(zcu)) id: {
             const elem_ty = ty.childType(zcu);
-            const elem_ty_id = try cg.layoutType(elem_ty, is_block_root);
+            const elem_ty_id = try cg.resolveInterfaceType(elem_ty, is_block_root);
             const id = cg.allocId();
             try cg.module.emit(gpa, .OpTypeRuntimeArray, .{
                 .id_result = id,
@@ -719,6 +753,18 @@ pub fn constNull(cg: *CodeGen, ty_id: Id) !Id {
         .id_result = result_id,
     });
     return result_id;
+}
+
+pub fn nullPtr(cg: *CodeGen, storage_class: StorageClass, ptr_ty_id: Id) !Id {
+    if (storage_class != .physical_storage_buffer) return cg.constNull(ptr_ty_id);
+    const zero = try cg.constInt(.usize, 0);
+    const id = cg.allocId();
+    try cg.body.emit(cg.gpa, .OpConvertUToPtr, .{
+        .id_result_type = ptr_ty_id,
+        .id_result = id,
+        .integer_value = zero,
+    });
+    return id;
 }
 
 pub fn decorate(
@@ -921,7 +967,11 @@ fn resolve(cg: *CodeGen, inst: Air.Inst.Ref) !Id {
         if (ty.isPtrAtRuntime(zcu)) {
             if (val.isUndef(zcu)) return try cg.constUndef(try cg.resolveType(ty, .direct));
             if (ty.zigTypeTag(zcu) == .optional) {
-                const payload = val.optionalValue(zcu) orelse return try cg.constNull(try cg.resolveType(ty, .direct));
+                const payload = val.optionalValue(zcu) orelse {
+                    const ptr_ty = ty.optionalChild(zcu);
+                    const storage_class = cg.storageClass(ptr_ty.ptrAddressSpace(zcu));
+                    return try cg.nullPtr(storage_class, try cg.resolveType(ty, .direct));
+                };
                 return try cg.constantPtr(payload);
             }
             return try cg.constantPtr(val);
@@ -1242,12 +1292,28 @@ fn constant(cg: *CodeGen, ty: Type, val: Value, repr: Repr) Error!Id {
         val.fmtValue(zcu),
         @tagName(ip.indexToKey(val.toIntern())),
     });
-    assert(!ty.isPtrAtRuntime(zcu));
-
     if (val.isUndef(zcu)) {
         return cg.constUndef(result_ty_id);
     }
 
+    if (ty.isPtrAtRuntime(zcu)) {
+        const ptr_ty = if (ty.zigTypeTag(zcu) == .optional) ty.optionalChild(zcu) else ty;
+        if (ptr_ty.ptrAddressSpace(zcu) != .physical_storage_buffer) {
+            return cg.todo("constant aggregate containing a pointer in address space '{t}'", .{ptr_ty.ptrAddressSpace(zcu)});
+        }
+        const ptr_val = ptr_val: {
+            if (ty.zigTypeTag(zcu) == .optional) {
+                break :ptr_val val.optionalValue(zcu) orelse {
+                    const storage_class = cg.storageClass(ptr_ty.ptrAddressSpace(zcu));
+                    return cg.nullPtr(storage_class, result_ty_id);
+                };
+            }
+            break :ptr_val val;
+        };
+        return cg.constantPtr(ptr_val);
+    }
+
+    const body_start = cg.body.instructions.items.len;
     const cacheable_id = cache: switch (ip.indexToKey(val.toIntern())) {
         .int_type,
         .ptr_type,
@@ -1411,6 +1477,7 @@ fn constant(cg: *CodeGen, ty: Type, val: Value, repr: Repr) Error!Id {
                 }
 
                 const comp_ty_id = try cg.resolveType(ty, .direct);
+                if (cg.body.instructions.items.len != body_start) return cg.constructComposite(comp_ty_id, constituents);
                 return cg.constantComposite(comp_ty_id, constituents);
             },
             .struct_type => {
@@ -1440,6 +1507,7 @@ fn constant(cg: *CodeGen, ty: Type, val: Value, repr: Repr) Error!Id {
                 }
 
                 const comp_ty_id = try cg.resolveType(ty, .direct);
+                if (cg.body.instructions.items.len != body_start) return cg.constructComposite(comp_ty_id, constituents.items);
                 return cg.constantComposite(comp_ty_id, constituents.items);
             },
             .tuple_type => |tuple| {
@@ -1457,6 +1525,7 @@ fn constant(cg: *CodeGen, ty: Type, val: Value, repr: Repr) Error!Id {
                 }
 
                 const comp_ty_id = try cg.resolveType(ty, .direct);
+                if (cg.body.instructions.items.len != body_start) return cg.constructComposite(comp_ty_id, constituents.items);
                 return cg.constantComposite(comp_ty_id, constituents.items);
             },
             else => unreachable,
@@ -2050,9 +2119,27 @@ fn resolveType(cg: *CodeGen, ty: Type, repr: Repr) Error!Id {
                     }),
                 },
             };
-            const child_ty_id = try cg.pointeeType(ptr_info.flags.address_space, child_ty, false);
             const storage_class = cg.storageClass(ptr_info.flags.address_space);
-            const ptr_ty_id = try cg.ptrType(child_ty_id, storage_class);
+            const ptr_ty_id = ptr: {
+                const layout_struct = if (storage_class == .physical_storage_buffer)
+                    cg.interface_structs.getPtr(.{ .ty = child_ty.toIntern(), .is_block_root = false })
+                else
+                    null;
+                if (layout_struct) |layout| {
+                    if (!layout.defined) {
+                        if (layout.forward_pointer == .none) {
+                            layout.forward_pointer = cg.allocId();
+                            try cg.module.emit(gpa, .OpTypeForwardPointer, .{
+                                .pointer_type = layout.forward_pointer,
+                                .storage_class = storage_class,
+                            });
+                        }
+                        break :ptr layout.forward_pointer;
+                    }
+                }
+                const child_ty_id = try cg.pointeeType(ptr_info.flags.address_space, child_ty, false);
+                break :ptr try cg.ptrType(child_ty_id, storage_class);
+            };
 
             if (ptr_info.flags.size != .slice) {
                 return ptr_ty_id;
@@ -3779,10 +3866,9 @@ fn needsLayout(cg: *CodeGen, as: std.lang.AddressSpace, pointee_ty: Type) bool {
 }
 
 fn pointeeType(cg: *CodeGen, as: std.lang.AddressSpace, ty: Type, is_block_root: bool) !Id {
-    return if (cg.needsLayout(as, ty))
-        cg.layoutType(ty, is_block_root)
-    else
-        cg.resolveType(ty, if (as == .input and ty.toIntern() == .bool_type) .direct else .indirect);
+    if (cg.needsLayout(as, ty)) return cg.resolveInterfaceType(ty, is_block_root);
+    const repr: Repr = if (as == .input and ty.toIntern() == .bool_type) .direct else .indirect;
+    return cg.resolveType(ty, repr);
 }
 
 fn convertLayout(cg: *CodeGen, ty: Type, dst_ty_id: Id, src_id: Id, src_ty_id: Id) Error!Id {
@@ -3815,7 +3901,8 @@ const AggregateCopy = struct {
         switch (ty.zigTypeTag(zcu)) {
             .array => {
                 const elem_ty = ty.childType(zcu);
-                for (0..ty.arrayLenIncludingSentinel(zcu)) |i| {
+                const len: usize = @intCast(ty.arrayLenIncludingSentinel(zcu));
+                for (0..len) |i| {
                     try ac.indices.append(cg.gpa, @intCast(i));
                     defer _ = ac.indices.pop();
                     try ac.copy(cg, elem_ty);
@@ -3874,7 +3961,7 @@ fn load(cg: *CodeGen, value_ty: Type, ptr_id: Id, options: MemoryOptions) !Id {
     };
     const bare_ty_id = try cg.resolveType(value_ty, repr);
     const load_ty_id = if (cg.needsLayout(options.ptr_address_space, value_ty))
-        try cg.layoutType(value_ty, cg.block_var_ids.contains(ptr_id))
+        try cg.resolveInterfaceType(value_ty, cg.block_var_ids.contains(ptr_id))
     else
         bare_ty_id;
 
@@ -3900,7 +3987,7 @@ fn store(cg: *CodeGen, value_ty: Type, ptr_id: Id, value_id: Id, options: Memory
     const bare_value_id = try cg.convertToIndirect(value_ty, value_id);
     const bare_ty_id = try cg.resolveType(value_ty, .indirect);
     const store_ty_id = if (cg.needsLayout(options.ptr_address_space, value_ty))
-        try cg.layoutType(value_ty, cg.block_var_ids.contains(ptr_id))
+        try cg.resolveInterfaceType(value_ty, cg.block_var_ids.contains(ptr_id))
     else
         bare_ty_id;
     const object_id = try cg.convertLayout(value_ty, store_ty_id, bare_value_id, bare_ty_id);
@@ -6254,32 +6341,21 @@ fn airIsNull(cg: *CodeGen, inst: Air.Inst.Index, is_pointer: bool, pred: enum { 
     const bool_ty_id = try cg.resolveType(.bool, .direct);
 
     if (optional_ty.optionalReprIsPayload(zcu)) {
-        // Pointer payload represents nullability: pointer or slice.
-        const loaded_id = if (is_pointer)
-            try cg.load(optional_ty, operand_id, .{})
+        const loaded_id = if (is_pointer) try cg.load(optional_ty, operand_id, .{}) else operand_id;
+        const value_ty = if (payload_ty.isSlice(zcu)) payload_ty.slicePtrFieldType(zcu) else payload_ty;
+        const value_id = if (payload_ty.isSlice(zcu)) try cg.extractField(value_ty, loaded_id, 0) else loaded_id;
+        const value_ty_id = try cg.resolveType(value_ty, .direct);
+        const null_id = if (value_ty.zigTypeTag(zcu) == .error_set)
+            try cg.constNull(value_ty_id)
         else
-            operand_id;
-
-        const ptr_ty = if (payload_ty.isSlice(zcu))
-            payload_ty.slicePtrFieldType(zcu)
-        else
-            payload_ty;
-
-        const ptr_id = if (payload_ty.isSlice(zcu))
-            try cg.extractField(ptr_ty, loaded_id, 0)
-        else
-            loaded_id;
-
-        const ptr_ty_id = try cg.resolveType(ptr_ty, .direct);
-        const null_id = try cg.constNull(ptr_ty_id);
-        const null_tmp: Temporary = .init(ptr_ty, null_id);
-        const ptr: Temporary = .init(ptr_ty, ptr_id);
-
+            try cg.nullPtr(cg.storageClass(value_ty.ptrAddressSpace(zcu)), value_ty_id);
+        const null_tmp: Temporary = .init(value_ty, null_id);
+        const value: Temporary = .init(value_ty, value_id);
         const op: std.math.CompareOperator = switch (pred) {
             .is_null => .eq,
             .is_non_null => .neq,
         };
-        const result = try cg.cmp(op, ptr, null_tmp);
+        const result = try cg.cmp(op, value, null_tmp);
         return try result.materialize(cg);
     }
 
