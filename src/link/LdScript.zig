@@ -322,7 +322,7 @@ const Tokenizer = struct {
 
                     '/' => if (tok.matches("/*")) {
                         state = .comment;
-                        tok.index += "/*".len;
+                        tok.index += 1;
                     } else {
                         state = .literal;
                     },
@@ -439,6 +439,11 @@ const TokenIterator = struct {
         return it.tokens[pos];
     }
 };
+
+test "empty GNU ld script comment" {
+    var tokenizer: Tokenizer = .{ .source = "/**/" };
+    try std.testing.expectEqual(Token.Id.comment, tokenizer.next().id);
+}
 
 const LdScript = @This();
 const Diags = @import("../link.zig").Diags;
