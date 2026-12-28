@@ -1049,8 +1049,6 @@ pub fn parseTargetQuery(options: std.Target.Query.ParseOptions) error{ParseFaile
 /// Exposes standard `zig build` options for choosing a target.
 pub fn standardTargetOptionsQueryOnly(b: *Build, args: StandardTargetOptionsArgs) Target.Query {
     const p = b.package;
-    const graph = b.graph;
-    const arena = graph.arena;
 
     const maybe_triple = b.option(
         []const u8,
@@ -1099,13 +1097,13 @@ pub fn standardTargetOptionsQueryOnly(b: *Build, args: StandardTargetOptionsArgs
     }
 
     for (whitelist) |q| {
-        log.info("allowed target: -Dtarget={s} -Dcpu={s}", .{
-            q.zigTriple(arena) catch @panic("OOM"),
-            q.serializeCpuAlloc(arena) catch @panic("OOM"),
+        log.info("allowed target: -Dtarget={f} -Dcpu={f}", .{
+            std.fmt.alt(&q, .printZigTriple),
+            std.fmt.alt(&q, .printCpu),
         });
     }
-    log.err("chosen target {q} does not match one of the allowed targets", .{
-        selected_target.zigTriple(arena) catch @panic("OOM"),
+    log.err("chosen target {qf} does not match one of the allowed targets", .{
+        std.fmt.alt(&selected_target, .printZigTriple),
     });
     p.invalid_user_input = true;
     return args.default_target;

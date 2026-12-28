@@ -2788,13 +2788,11 @@ fn cmdLibC(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
             libc_installation,
             environ_map,
         ) catch |err| {
-            const zig_target = try target.zigTriple(arena);
-            fatal("unable to detect libc for target {s}: {t}", .{ zig_target, err });
+            fatal("unable to detect libc for target {f}: {t}", .{ std.fmt.alt(&target, .printZigTriple), err });
         };
 
         if (libc_dirs.libc_include_dir_list.len == 0) {
-            const zig_target = try target.zigTriple(arena);
-            fatal("no include dirs detected for target {s}", .{zig_target});
+            fatal("no include dirs detected for target {f}", .{std.fmt.alt(&target, .printZigTriple)});
         }
 
         for (libc_dirs.libc_include_dir_list) |include_dir| {
