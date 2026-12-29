@@ -1254,6 +1254,16 @@ fn expectIfStatement(p: *Parse) !Node.Index {
 fn expectElseStatement(p: *Parse) !Node.Index {
     if (try p.parseNestingStatement()) |statement| return statement;
     const comptime_token = p.eatToken(.keyword_comptime);
+    if (comptime_token) |token| {
+        const opt_block_expr = try p.parseBlockExpr();
+        if (opt_block_expr) |block_expr| {
+            return p.addNode(.{
+                .tag = .@"comptime",
+                .main_token = token,
+                .data = .{ .node = block_expr },
+            });
+        }
+    }
     const assign = try p.expectAssignExpr();
     if (p.tokenTag(p.tok_i) != .keyword_else) {
         try p.expectSemicolon(.expected_semi_after_stmt, true);

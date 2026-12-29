@@ -4617,6 +4617,13 @@ test "zig fmt: else comptime expr" {
         \\comptime {
         \\    for ("") |_| {} else comptime foo();
         \\}
+        \\comptime {
+        \\    if (true) {
+        \\        foo();
+        \\    } else comptime {
+        \\        foo();
+        \\    }
+        \\}
         \\
     );
 }
