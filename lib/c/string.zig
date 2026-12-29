@@ -317,7 +317,10 @@ fn strchrnul(char_string: [*:0]const c_char, signed_large_char: c_int) callconv(
 }
 
 fn strcasestr(haystack: [*:0]const c_char, needle: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
-    return @constCast(haystack[std.ascii.findIgnoreCase(std.mem.span(@as([*:0]const u8, @ptrCast(haystack))), std.mem.span(@as([*:0]const u8, @ptrCast(needle)))) orelse return null ..]);
+    return @constCast(haystack[std.ascii.findIgnoreCase(
+        std.mem.span(@as([*:0]const u8, @ptrCast(haystack))),
+        std.mem.span(@as([*:0]const u8, @ptrCast(needle))),
+    ) orelse return null ..]);
 }
 
 fn mempcpy(noalias dst: *anyopaque, noalias src: *const anyopaque, len: usize) callconv(.c) *anyopaque {
