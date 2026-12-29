@@ -200,26 +200,25 @@ fn strndup(str: [*]const c_char, n: usize) callconv(.c) ?[*:0]c_char {
     return @ptrCast(d);
 }
 
-fn strtok_r(noalias maybe_str: ?[*:0]c_char, noalias values: [*:0]const c_char, noalias state: *?[*:0]c_char) callconv(.c) ?[*:0]c_char {
-    const str = if (maybe_str) |str|
-        str
-    else if (state.*) |state_str|
-        state_str
-    else
+fn strtok_r(
+    noalias optional_string: ?[*:0]c_char,
+    noalias values: [*:0]const c_char,
+    noalias iterator: *?[*:0]c_char,
+) callconv(.c) ?[*:0]c_char {
+    const start = if (optional_string) |s| s else if (iterator.*) |s| s else return null;
+    const end = start + strspn(start, values);
+    if (end[0] == 0) {
+        iterator.* = null;
         return null;
-
-    const str_bytes = std.mem.span(@as([*:0]u8, @ptrCast(str)));
-    const values_bytes = std.mem.span(@as([*:0]const u8, @ptrCast(values)));
-    const tok_start = std.mem.findNone(u8, str_bytes, values_bytes) orelse return null;
-
-    if (std.mem.findAnyPos(u8, str_bytes, tok_start, values_bytes)) |tok_end| {
-        str[tok_end] = 0;
-        state.* = str[tok_end + 1 ..];
-    } else {
-        state.* = str[str_bytes.len..];
     }
-
-    return str[tok_start..];
+    const it = end + std.c.strcspn(end, values);
+    if (it[0] != 0) {
+        it[0] = 0;
+        iterator.* = it + 1;
+    } else {
+        iterator.* = null;
+    }
+    return end;
 }
 
 fn stpcpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char) callconv(.c) [*]c_char {
