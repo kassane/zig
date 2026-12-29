@@ -1283,7 +1283,7 @@ pub fn addCheckFile(
 
 /// References a file or directory relative to the source root.
 pub fn path(b: *Build, sub_path: []const u8) LazyPath {
-    if (fs.path.isAbsolute(sub_path)) {
+    if (Io.Dir.path.isAbsolute(sub_path)) {
         panic("sub_path is expected to be relative to the build root, but was this absolute path: {q}. Absolute paths can cause problems but can be created via Graph.cwdRelativePath", .{sub_path});
     }
     return .{ .src_path = .{
@@ -1303,13 +1303,13 @@ pub fn pathList(b: *Build, sub_paths: []const []const u8) []const LazyPath {
 pub fn pathJoin(b: *Build, paths: []const []const u8) []u8 {
     const graph = b.graph;
     const arena = graph.arena;
-    return fs.path.join(arena, paths) catch @panic("OOM");
+    return Io.Dir.path.join(arena, paths) catch @panic("OOM");
 }
 
 pub fn pathResolve(b: *Build, paths: []const []const u8) []u8 {
     const graph = b.graph;
     const arena = graph.arena;
-    return fs.path.resolve(arena, paths) catch @panic("OOM");
+    return Io.Dir.path.resolve(arena, paths) catch @panic("OOM");
 }
 
 pub fn fmt(b: *Build, comptime format: []const u8, args: anytype) []u8 {
@@ -1417,7 +1417,7 @@ fn tryFindProgram(b: *Build, full_path: []const u8) ?[]const u8 {
 
     if (builtin.os.tag == .windows) {
         if (b.graph.environ_map.get("PATHEXT")) |PATHEXT| {
-            var it = mem.tokenizeScalar(u8, PATHEXT, fs.path.delimiter);
+            var it = mem.tokenizeScalar(u8, PATHEXT, Io.Dir.path.delimiter);
 
             const extended_path_buf = arena.alloc(u8, full_path.len + 1 + std.process.WindowsExtension.max_len) catch @panic("OOM");
             @memcpy(extended_path_buf[0..full_path.len], full_path);
@@ -2131,7 +2131,7 @@ fn handleResult(b: *Build, result: anyerror!void) void {
     }
 }
 
-// dirnameAllowEmpty is a variant of fs.path.dirname
+// dirnameAllowEmpty is a variant of Io.Dir.path.dirname
 // that allows "" to refer to the root for relative paths.
 //
 // For context, dirname("foo") and dirname("") are both null.
@@ -2140,8 +2140,8 @@ fn handleResult(b: *Build, result: anyerror!void) void {
 //
 // dirname("") should still be null, because we can't go up any further.
 fn dirnameAllowEmpty(full_path: []const u8) ?[]const u8 {
-    return fs.path.dirname(full_path) orelse {
-        if (fs.path.isAbsolute(full_path) or full_path.len == 0) return null;
+    return Io.Dir.path.dirname(full_path) orelse {
+        if (Io.Dir.path.isAbsolute(full_path) or full_path.len == 0) return null;
 
         return "";
     };
@@ -2150,7 +2150,7 @@ fn dirnameAllowEmpty(full_path: []const u8) ?[]const u8 {
 test dirnameAllowEmpty {
     try std.testing.expectEqualStrings(
         "foo",
-        dirnameAllowEmpty("foo" ++ fs.path.sep_str ++ "bar") orelse @panic("unexpected null"),
+        dirnameAllowEmpty("foo" ++ Io.Dir.path.sep_str ++ "bar") orelse @panic("unexpected null"),
     );
 
     try std.testing.expectEqualStrings(
@@ -2239,7 +2239,7 @@ pub const LazyPath = union(enum) {
                     // - rel_path was relative, and is now ""
                     // In either case, the build script tried to go too far
                     // and we should panic.
-                    if (fs.path.isAbsolute(rel_path)) {
+                    if (Io.Dir.path.isAbsolute(rel_path)) {
                         dumpBadDirnameHelp(null, null,
                             \\dirname() attempted to traverse outside the root.
                             \\No more directories left to go up.
@@ -2285,23 +2285,23 @@ pub const LazyPath = union(enum) {
         return switch (lazy_path) {
             .src_path => |src| .{ .src_path = .{
                 .owner = src.owner,
-                .sub_path = try fs.path.resolve(arena, &.{ src.sub_path, sub_path }),
+                .sub_path = try Io.Dir.path.resolve(arena, &.{ src.sub_path, sub_path }),
             } },
             .generated => |gen| .{ .generated = .{
                 .index = gen.index,
                 .up = gen.up,
-                .sub_path = try fs.path.resolve(arena, &.{ gen.sub_path, sub_path }),
+                .sub_path = try Io.Dir.path.resolve(arena, &.{ gen.sub_path, sub_path }),
             } },
             .cwd_relative => |cwd_relative| .{
-                .cwd_relative = try fs.path.resolve(arena, &.{ cwd_relative, sub_path }),
+                .cwd_relative = try Io.Dir.path.resolve(arena, &.{ cwd_relative, sub_path }),
             },
             .relative => |r| .{ .relative = .{
                 .base = r.base,
-                .sub_path = try fs.path.resolve(arena, &.{ r.sub_path, sub_path }),
+                .sub_path = try Io.Dir.path.resolve(arena, &.{ r.sub_path, sub_path }),
             } },
             .dependency => |dep| .{ .dependency = .{
                 .dependency = dep.dependency,
-                .sub_path = try fs.path.resolve(arena, &.{ dep.sub_path, sub_path }),
+                .sub_path = try Io.Dir.path.resolve(arena, &.{ dep.sub_path, sub_path }),
             } },
         };
     }
