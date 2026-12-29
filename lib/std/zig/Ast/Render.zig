@@ -2931,7 +2931,7 @@ const Space = enum {
     /// Additionally consume the next token if it is a semicolon.
     /// In either case, a newline will be inserted afterwards.
     semicolon,
-    /// Will be transformed in to either semicolon or remove_semicolon before rendering.
+    /// Indicates that the space terminates a statement and may no longer need a semicolon.
     /// This tag exists for a grammar migration and should be removed after Zig 0.18.0.
     maybe_remove_semicolon,
     /// Consume but do not render the next token if it is a semicolon.
@@ -3487,6 +3487,7 @@ fn migrateMaybeRemoveSemicolon(tag: Ast.Node.Tag) bool {
         .@"errdefer",
         .@"nosuspend",
         .@"suspend",
+        .@"comptime",
         => true,
         else => false,
     };

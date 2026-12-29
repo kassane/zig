@@ -85,17 +85,15 @@ Statement
      / !NestingStatementPrefix KEYWORD_comptime? AssignExpr SEMICOLON
 
 NestingStatement
-    <- IfStatement
-     / BlockLabel? (Block / KEYWORD_inline? (ForStatement / WhileStatement) / SwitchExpr)
+    <- KEYWORD_comptime? IfStatement
+     / KEYWORD_comptime? BlockLabel? (Block / KEYWORD_inline? (ForStatement / WhileStatement) / SwitchExpr)
      / KEYWORD_nosuspend Statement
-     / KEYWORD_comptime BlockLabel? Block
      / KEYWORD_suspend Statement
 
 NestingStatementPrefix
-    <- KEYWORD_if
-     / BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
+    <- KEYWORD_comptime? KEYWORD_if
+     / KEYWORD_comptime? BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
      / KEYWORD_nosuspend
-     / KEYWORD_comptime BlockLabel? LBRACE
 
 IfStatement
     <- IfPrefix NestingStatement (KEYWORD_else Payload? ElseStatement / !KEYWORD_else)

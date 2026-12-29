@@ -631,9 +631,9 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseIfStatement()) break :blk_0 true;
+            if ((try p.parseKEYWORD_comptime() or true) and try p.parseIfStatement()) break :blk_0 true;
             p.i = pos_0;
-            if ((try p.parseBlockLabel() or true) and blk_2: {
+            if ((try p.parseKEYWORD_comptime() or true) and (try p.parseBlockLabel() or true) and blk_2: {
                 const pos_2 = p.i;
                 if (try p.parseBlock()) break :blk_2 true;
                 p.i = pos_2;
@@ -653,8 +653,6 @@ const Parser = struct {
             p.i = pos_0;
             if (try p.parseKEYWORD_nosuspend() and try p.parseStatement()) break :blk_0 true;
             p.i = pos_0;
-            if (try p.parseKEYWORD_comptime() and (try p.parseBlockLabel() or true) and try p.parseBlock()) break :blk_0 true;
-            p.i = pos_0;
             if (try p.parseKEYWORD_suspend() and try p.parseStatement()) break :blk_0 true;
             p.i = pos_0;
             break :blk_0 false;
@@ -667,9 +665,9 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseKEYWORD_if()) break :blk_0 true;
+            if ((try p.parseKEYWORD_comptime() or true) and try p.parseKEYWORD_if()) break :blk_0 true;
             p.i = pos_0;
-            if ((try p.parseBlockLabel() or true) and blk_2: {
+            if ((try p.parseKEYWORD_comptime() or true) and (try p.parseBlockLabel() or true) and blk_2: {
                 const pos_2 = p.i;
                 if (try p.parseLBRACE()) break :blk_2 true;
                 p.i = pos_2;
@@ -688,8 +686,6 @@ const Parser = struct {
             }) break :blk_0 true;
             p.i = pos_0;
             if (try p.parseKEYWORD_nosuspend()) break :blk_0 true;
-            p.i = pos_0;
-            if (try p.parseKEYWORD_comptime() and (try p.parseBlockLabel() or true) and try p.parseLBRACE()) break :blk_0 true;
             p.i = pos_0;
             break :blk_0 false;
         };

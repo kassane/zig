@@ -82,7 +82,7 @@ test "zig fmt: migrate remove semicolons" {
         \\    };
         \\    comptime if (true) {
         \\        f();
-        \\    };
+        \\    }
         \\    defer if (true) {
         \\        f();
         \\    }

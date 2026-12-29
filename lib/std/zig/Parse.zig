@@ -950,16 +950,9 @@ fn expectContainerField(p: *Parse) !Node.Index {
 }
 
 fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
-    if (p.eatToken(.keyword_comptime)) |comptime_token| {
-        const opt_block_expr = try p.parseBlockExpr();
-        if (opt_block_expr) |block_expr| {
-            return p.addNode(.{
-                .tag = .@"comptime",
-                .main_token = comptime_token,
-                .data = .{ .node = block_expr },
-            });
-        }
+    if (try p.parseNestingStatement()) |statement| return statement;
 
+    if (p.eatToken(.keyword_comptime)) |comptime_token| {
         if (is_block_level) {
             return p.expectVarAssignStatement(comptime_token);
         } else {
@@ -1002,8 +995,6 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
         else => {},
     }
 
-    if (try p.parseNestingStatement()) |statement| return statement;
-
     if (is_block_level) {
         return p.expectVarAssignStatement(null);
     } else {
@@ -1015,7 +1006,6 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
 
 fn parseNestingStatement(p: *Parse) Error!?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
-        .keyword_if => return try p.expectIfStatement(),
         .keyword_nosuspend => {
             return try p.addNode(.{
                 .tag = .@"nosuspend",
@@ -1032,6 +1022,25 @@ fn parseNestingStatement(p: *Parse) Error!?Node.Index {
         },
         else => {},
     }
+
+    if (p.eatToken(.keyword_comptime)) |comptime_token| {
+        if (try p.parseIfForWhileBlockSwitchStatement()) |statement| {
+            return try p.addNode(.{
+                .tag = .@"comptime",
+                .main_token = comptime_token,
+                .data = .{ .node = statement },
+            });
+        } else {
+            p.tok_i -= 1; // Un-eat the comptime token
+            return null;
+        }
+    } else {
+        return try p.parseIfForWhileBlockSwitchStatement();
+    }
+}
+
+fn parseIfForWhileBlockSwitchStatement(p: *Parse) Error!?Node.Index {
+    if (p.tokenTag(p.tok_i) == .keyword_if) return try p.expectIfStatement();
 
     const opt_label_token = p.parseBlockLabel();
 
@@ -1254,16 +1263,6 @@ fn expectIfStatement(p: *Parse) !Node.Index {
 fn expectElseStatement(p: *Parse) !Node.Index {
     if (try p.parseNestingStatement()) |statement| return statement;
     const comptime_token = p.eatToken(.keyword_comptime);
-    if (comptime_token) |token| {
-        const opt_block_expr = try p.parseBlockExpr();
-        if (opt_block_expr) |block_expr| {
-            return p.addNode(.{
-                .tag = .@"comptime",
-                .main_token = token,
-                .data = .{ .node = block_expr },
-            });
-        }
-    }
     const assign = try p.expectAssignExpr();
     if (p.tokenTag(p.tok_i) != .keyword_else) {
         try p.expectSemicolon(.expected_semi_after_stmt, true);
